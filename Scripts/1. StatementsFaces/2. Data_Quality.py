@@ -1,6 +1,5 @@
 # %% #######################################################################################################################
 # The goal of this script is to provide a quality check to the preprocessed data and build a report
-# Gustavo Couto de Jesus | @gustavocjesus.bsky.social | www.linkedin.com/in/gustavocj | https://github.com/GustavoCoutoJesus
 ############################################################################################################################
 
 # %%  Advanced Quality Control (Grouped SNR, Periodograms, Condition Overviews)

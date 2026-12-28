@@ -1,49 +1,66 @@
 # %% #######################################################################################################################
-# The goal of this script is to run supplementary analyses correlating political variables (from a post-exp survey) with FAA
-# Gustavo Couto de Jesus | @gustavocjesus.bsky.social | www.linkedin.com/in/gustavocj | https://github.com/GustavoCoutoJesus
+# Supplementary individual-difference analysis: Survey-FAA correlations (5,000 label-shuffling permutations + BH-FDR)
+# and single-trial random-intercept LMM moderation checks (FAA ~ Condition * Survey + (1 | Participant))
+# across Study 1 Just Faces (raw FAA) and Statements & Faces (politician-baselined FAA).
 ############################################################################################################################
 
-# %% Cell 1: Extract FAA Data & Compute Participant-Level Condition Means
-import os
+# %% Cell 1: Configuration, Paths & Display Labels
 import re
+import sys
+import warnings
+from pathlib import Path
+
 import mne
 import numpy as np
 import pandas as pd
-from pathlib import Path
-import scipy.stats as stats
 import matplotlib.pyplot as plt
-import seaborn as sns
+import matplotlib.colors as mcolors
+from matplotlib.cm import ScalarMappable
+from matplotlib.patches import Rectangle
+from scipy.stats import pearsonr
+import statsmodels.formula.api as smf
+from statsmodels.stats.multitest import multipletests
+
+warnings.filterwarnings("ignore", category=RuntimeWarning, module=r"mne.*")
+warnings.filterwarnings("ignore", category=UserWarning, module=r"statsmodels.*")
+
+INTERACTIVE_SESSION = hasattr(sys, "ps1") or ("ipykernel" in sys.modules)
 
 # ==============================================================================
 # Configuration & Paths
 # ==============================================================================
 BATCH_NAME = "Batch_06_VirtualCz_8-12Hz"
 FAA_METHOD = "diff"
-
-# Toggles for processing pipeline
-USE_Z_SCORES = False
-# Baseline options: 'raw', 'party', 'politician'
-BASELINE_TYPE = 'politician'  
+BASELINE_TYPE = "politician"  # Options: 'raw', 'party', 'politician'
 
 PROJECT_FOLDER = Path("DEFINE YOUR PROJECT FOLDER HERE")
-DERIVATIVES_DIR = PROJECT_FOLDER / 'bids' / 'derivatives'
-QC_DIR = DERIVATIVES_DIR / 'quality_check' / BATCH_NAME
+DERIVATIVES_DIR = PROJECT_FOLDER / "bids" / "derivatives"
+EEG_PROCESSED_DIR = DERIVATIVES_DIR / "processed" / BATCH_NAME
+QC_DIR = DERIVATIVES_DIR / "quality_check" / BATCH_NAME
 
-# Survey Paths (Aligned with 1_survey_preprocessing and 2_survey_sample_description)
 PROJECT_FOLDER_SURVEY = Path("DEFINE SURVEY FOLDER")
-SURVEY_DIR = PROJECT_FOLDER_SURVEY / "survey" #remove subfolder if necessary (the replication package survey files are located in the Scripts folder)
+SURVEY_DIR = PROJECT_FOLDER_SURVEY / "survey"  # Remove subfolder if survey .sav files are placed directly in Scripts/
 
-FIGURES_DIR = DERIVATIVES_DIR / "figures" / "Batch_06_VirtualCz_8-12Hz" / "diff" / "FAA_survey"
+FIGURES_DIR = DERIVATIVES_DIR / "figures" / BATCH_NAME / FAA_METHOD / "FAA_survey"
 FIGURES_DIR.mkdir(parents=True, exist_ok=True)
 
-EXCLUDE_SUBJECTS = {"sub-P03"}  
+# Label-shuffling permutation settings
+N_PERMS = 5000
+RANDOM_SEED = 42
 
-# Auto-Exclude Flagged Participants
-flag_file = QC_DIR / 'Flagged_Bad_F3_F4_Participants.csv'
+# Heatmap styling
+HEATMAP_VMIN = -0.50
+HEATMAP_VMAX = 0.50
+NS_GREY_RGB = np.array([0.85, 0.85, 0.85])
+NS_COLOR_WEIGHT = 0.28
+
+# Auto-exclude flagged participants
+EXCLUDE_SUBJECTS = {"sub-P03"}
+flag_file = QC_DIR / "Flagged_Bad_F3_F4_Participants.csv"
 if flag_file.exists():
     df_flags = pd.read_csv(flag_file)
-    if not df_flags.empty and 'Subject' in df_flags.columns:
-        EXCLUDE_SUBJECTS.update(df_flags['Subject'].unique())
+    if not df_flags.empty and "Subject" in df_flags.columns:
+        EXCLUDE_SUBJECTS.update(df_flags["Subject"].unique())
 
 # Event Dictionaries
 EVENTS_STATEMENTSFACES = {
@@ -97,98 +114,147 @@ EVENTS_STATEMENTSFACES = {
     'PVV/Wilders/right/positive/Immigration': 146, 'PVV/Wilders/right/positive/Integration': 147, 'PVV/Wilders/right/positive/Vegetarianism': 148,
 }
 ID_TO_EVENT = {v: k for k, v in EVENTS_STATEMENTSFACES.items()}
-JF_EVENT_MAP = {201: ('PVV', 'Agema'), 202: ('PVV', 'Wilders'), 211: ('GL', 'Klaver'), 212: ('GL', 'Timmermans')}
+JF_EVENT_MAP = {201: ("PVV", "Agema"), 202: ("PVV", "Wilders"), 211: ("GL", "Klaver"), 212: ("GL", "Timmermans")}
 
+SURVEY_BASE_COLS = [
+    "avg_PIS_positive",
+    "avg_PIS_negative",
+    "valence_GL",
+    "valence_PVV",
+    "valence_Left_Politicians",
+    "valence_Right_Politicians",
+    "lr_Ideology",
+]
+
+SURVEY_DISPLAY_LABELS = {
+    "avg_PIS_positive": "Average Positive PIS",
+    "avg_PIS_negative": "Average Negative PIS",
+    "valence_GL": "Valence In-party",
+    "valence_PVV": "Valence Out-party",
+    "valence_Left_Politicians": "Valence In-party Politicians",
+    "valence_Right_Politicians": "Valence Out-party Politicians",
+    "lr_Ideology": "Left-Right Ideology",
+}
+
+SF_FAA_COLS = ["FAA_PVV_right", "FAA_PVV_left", "FAA_GL_right", "FAA_GL_left"]
+JF_FAA_COLS = ["FAA_JF_PVV", "FAA_JF_GL"]
+
+CONDITION_DISPLAY_LABELS = {
+    "FAA_PVV_right": "Congruent Out-party",
+    "FAA_PVV_left": "Incongruent Out-party",
+    "FAA_GL_right": "Incongruent In-party",
+    "FAA_GL_left": "Congruent In-party",
+    "FAA_JF_PVV": "Out-party",
+    "FAA_JF_GL": "In-party",
+}
+
+
+# %% Cell 2: Extract FAA Trials, Participant Means & Survey Variables
 print("=============================================================================================")
-print(f"1. Extracting FAA Participant-Level Means (Baseline: {BASELINE_TYPE}, Z-Score: {USE_Z_SCORES})")
+print(f"1. Extracting FAA Data (Baseline: {BASELINE_TYPE}, Batch: {BATCH_NAME}) & Survey Variables")
 print("=============================================================================================")
 
-eeg_processed_dir = DERIVATIVES_DIR / 'processed' / BATCH_NAME
-subject_folders = sorted([d for d in eeg_processed_dir.iterdir() if d.is_dir() and d.name.startswith('sub-')])
+subject_folders = sorted([d for d in EEG_PROCESSED_DIR.iterdir() if d.is_dir() and d.name.startswith("sub-")])
 
-all_trials = []
+sf_trial_records = []
+jf_trial_records = []
 
 for subj_dir in subject_folders:
     subject = subj_dir.name
-    if subject in EXCLUDE_SUBJECTS: continue
+    if subject in EXCLUDE_SUBJECTS:
+        continue
 
-    eeg_dir = subj_dir / 'eeg'
-    sf_file = eeg_dir / f"{subject}_task-StatementsFaces_faa_{FAA_METHOD}-epo.fif" 
+    eeg_dir = subj_dir / "eeg"
+    sf_file = eeg_dir / f"{subject}_task-StatementsFaces_faa_{FAA_METHOD}-epo.fif"
     jf_file = eeg_dir / f"{subject}_task-JustFaces_faa_{FAA_METHOD}-epo.fif"
+    if not (sf_file.exists() and jf_file.exists()):
+        continue
 
-    if sf_file.exists() and jf_file.exists():
-        
-        # JF Baselines 
-        epochs_jf = mne.read_epochs(jf_file, preload=True, verbose=False)
-        time_mask_jf = (epochs_jf.times >= 0.0) & (epochs_jf.times <= 1.2)
-        mean_faa_jf_trials = np.mean(epochs_jf.get_data(picks='FAA')[:, 0, time_mask_jf], axis=-1)
-        
-        party_vals = {'GL': [], 'PVV': []}
-        pol_vals = {'Klaver': [], 'Timmermans': [], 'Agema': [], 'Wilders': []}
-        
-        for idx, ev_id in enumerate(epochs_jf.events[:, 2]):
-            if ev_id in JF_EVENT_MAP:
-                party, pol = JF_EVENT_MAP[ev_id]
-                val = mean_faa_jf_trials[idx]
-                party_vals[party].append(val)
-                pol_vals[pol].append(val)
-                
-        overall_mean = np.mean(mean_faa_jf_trials)
-        party_means = {k: np.mean(v) if len(v) > 0 else overall_mean for k, v in party_vals.items()}
-        pol_means = {k: np.mean(v) if len(v) > 0 else party_means.get('GL' if k in ['Klaver','Timmermans'] else 'PVV', overall_mean) for k, v in pol_vals.items()}
+    canon_subject = f"P{int(subject.replace('sub-P', ''))}"
 
-        # SF Extraction
-        epochs = mne.read_epochs(sf_file, preload=True, verbose=False)
-        time_mask = (epochs.times >= 0.0) & (epochs.times <= 1.2)
-        mean_faa_per_trial = np.mean(epochs.get_data(picks='FAA')[:, 0, time_mask], axis=-1)
-        
-        for i, event_id in enumerate(epochs.events[:, 2]):
-            event_name = ID_TO_EVENT.get(event_id)
-            if not event_name: continue
-                
-            parts = event_name.split('/')
-            party, pol, statement = parts[0], parts[1], parts[2]
-            
-            raw_val = mean_faa_per_trial[i]
-            if BASELINE_TYPE == 'party':
-                final_val = raw_val - party_means.get(party, overall_mean)
-            elif BASELINE_TYPE == 'politician':
-                final_val = raw_val - pol_means.get(pol, overall_mean)
-            else:
-                final_val = raw_val
-            
-            # Map Subject to canonical "P1" formatting to match survey data
-            subject_num = int(subject.replace("sub-P", ""))
-            canon_subject = f"P{subject_num}"
-            
-            all_trials.append({
-                'Participant': canon_subject,
-                'Condition': f"FAA_{party}_{statement}",
-                'FAA_Value': final_val
-            })
+    # --- Just Faces ---
+    epochs_jf = mne.read_epochs(jf_file, preload=True, verbose=False)
+    time_mask_jf = (epochs_jf.times >= 0.0) & (epochs_jf.times <= 1.2)
+    mean_faa_jf_trials = np.mean(epochs_jf.get_data(picks="FAA")[:, 0, time_mask_jf], axis=-1)
 
-df_trials = pd.DataFrame(all_trials)
+    party_vals = {"GL": [], "PVV": []}
+    pol_vals = {"Klaver": [], "Timmermans": [], "Agema": [], "Wilders": []}
+    for idx, ev_id in enumerate(epochs_jf.events[:, 2]):
+        if ev_id in JF_EVENT_MAP:
+            party, pol = JF_EVENT_MAP[ev_id]
+            val = float(mean_faa_jf_trials[idx])
+            party_vals[party].append(val)
+            pol_vals[pol].append(val)
+            jf_trial_records.append(
+                {
+                    "Participant": canon_subject,
+                    "Condition": f"FAA_JF_{party}",
+                    "Face": party,
+                    "Politician": pol,
+                    "face_out": 0.5 if party == "PVV" else -0.5,
+                    "FAA_Value": val,
+                }
+            )
 
-# Z-score standardisation toggle
-if USE_Z_SCORES:
-    df_trials['FAA_Value'] = (df_trials['FAA_Value'] - df_trials['FAA_Value'].mean()) / df_trials['FAA_Value'].std()
+    overall_mean = float(np.mean(mean_faa_jf_trials))
+    party_means = {k: float(np.mean(v)) if v else overall_mean for k, v in party_vals.items()}
+    pol_means = {
+        k: float(np.mean(v)) if v else party_means.get("GL" if k in ("Klaver", "Timmermans") else "PVV", overall_mean)
+        for k, v in pol_vals.items()
+    }
 
-# Group by Participant and Condition to extract Participant-level condition means
-df_faa_means = df_trials.groupby(['Participant', 'Condition'])['FAA_Value'].mean().reset_index()
+    # --- Statements & Faces (Politician-baselined) ---
+    epochs_sf = mne.read_epochs(sf_file, preload=True, verbose=False)
+    time_mask_sf = (epochs_sf.times >= 0.0) & (epochs_sf.times <= 1.2)
+    mean_faa_sf_trials = np.mean(epochs_sf.get_data(picks="FAA")[:, 0, time_mask_sf], axis=-1)
 
-# Pivot to wide format (1 row per participant)
-df_faa_wide = df_faa_means.pivot(index='Participant', columns='Condition', values='FAA_Value').reset_index()
+    for i, event_id in enumerate(epochs_sf.events[:, 2]):
+        event_name = ID_TO_EVENT.get(event_id)
+        if not event_name:
+            continue
+        parts = event_name.split("/")
+        party, pol, statement = parts[0], parts[1], parts[2]
+        raw_val = float(mean_faa_sf_trials[i])
+        if BASELINE_TYPE == "party":
+            final_val = raw_val - party_means.get(party, overall_mean)
+        elif BASELINE_TYPE == "politician":
+            final_val = raw_val - pol_means.get(pol, overall_mean)
+        else:
+            final_val = raw_val
 
-print(f"Extracted FAA means for {len(df_faa_wide)} valid participants.")
-print(df_faa_wide.head())
+        stmt_party = "GL" if statement == "left" else "PVV"
+        sf_trial_records.append(
+            {
+                "Participant": canon_subject,
+                "Condition": f"FAA_{party}_{statement}",
+                "Face": party,
+                "Politician": pol,
+                "Statement": stmt_party,
+                "face_out": 0.5 if party == "PVV" else -0.5,
+                "stmt_out": 0.5 if stmt_party == "PVV" else -0.5,
+                "incong": 0.5 if party != stmt_party else -0.5,
+                "FAA_Value": final_val,
+            }
+        )
+
+df_sf_trials = pd.DataFrame(sf_trial_records)
+df_jf_trials = pd.DataFrame(jf_trial_records)
+
+df_sf_wide = (
+    df_sf_trials.groupby(["Participant", "Condition"])["FAA_Value"]
+    .mean()
+    .unstack("Condition")
+    .reset_index()
+)
+df_jf_wide = (
+    df_jf_trials.groupby(["Participant", "Condition"])["FAA_Value"]
+    .mean()
+    .unstack("Condition")
+    .reset_index()
+)
 
 
-# %% Cell 2: Extract Survey Data, Compute Metrics & Align
-print("\n=============================================================================================")
-print("2. Extracting Survey Variables & Aligning with Valid FAA Participants")
-print("=============================================================================================")
-
-# Locate Survey Files
+# --- Survey Extraction ---
 def _resolve_pre_post_spss(sdir: Path):
     cands_post = sorted(sdir.glob("*post*experiment*.sav"), key=lambda p: p.stat().st_mtime, reverse=True)
     post_path = cands_post[0] if cands_post else None
@@ -196,1069 +262,493 @@ def _resolve_pre_post_spss(sdir: Path):
     pre_path = next((p for p in all_sav if "post" not in p.name.lower()), None)
     return pre_path, post_path
 
-pre_path, post_path = _resolve_pre_post_spss(SURVEY_DIR)
-if not pre_path: raise FileNotFoundError(f"No PRE .sav found in {SURVEY_DIR}")
 
-df_pre = pd.read_spss(pre_path)
-df_post = pd.read_spss(post_path) if post_path else pd.DataFrame()
-
-# Clean Participant IDs
 def _extract_pid(raw):
-    if pd.isna(raw): return None
+    if pd.isna(raw):
+        return None
     s = str(raw).strip().replace("\n", "").replace("\r", "")
-    m = re.search(r'[_-]?[Pp]\s*([0-9]{1,3})\s*$', s)
-    if m: return int(m.group(1))
-    hits = re.findall(r'[Pp]\s*([0-9]{1,3})', s)
+    m = re.search(r"[_-]?[Pp]\s*([0-9]{1,3})\s*$", s)
+    if m:
+        return int(m.group(1))
+    hits = re.findall(r"[Pp]\s*([0-9]{1,3})", s)
     return int(hits[-1]) if hits else None
 
-def _clean_participants(df):
-    if "P_ID" not in df.columns: return df.copy()
+
+def _clean_participants(df: pd.DataFrame) -> pd.DataFrame:
     tmp = df.copy()
     tmp["pid_num"] = tmp["P_ID"].apply(_extract_pid)
     tmp = tmp[~tmp["P_ID"].astype(str).str.contains(r"(?i)\btest\b", na=False) & tmp["pid_num"].notna()].copy()
     tmp["Participant"] = tmp["pid_num"].apply(lambda n: f"P{int(n)}")
     return tmp.drop(columns=["pid_num"])
 
-df_pre_clean = _clean_participants(df_pre)
-df_post_clean = _clean_participants(df_post)
 
-# Extract PRE Variables
-df_survey_vars = df_pre_clean[['Participant']].copy()
-
-pis_map = {"nooit/zelden": 1, "soms": 2, "vaak": 3, "altijd": 4}
-def _get_pis(df, prefix):
+def _get_pis(df: pd.DataFrame, prefix: str) -> pd.Series:
+    pis_map = {"nooit/zelden": 1, "soms": 2, "vaak": 3, "altijd": 4}
     cols = [c for c in df.columns if c.startswith(prefix)]
-    if not cols: return pd.Series(np.nan, index=df.index)
     frames = []
     for c in cols:
         s_str = df[c].astype(str).str.strip().str.lower()
-        frames.append(s_str.map(pis_map).fillna(pd.to_numeric(s_str, errors='coerce')).astype(float))
+        frames.append(s_str.map(pis_map).fillna(pd.to_numeric(s_str, errors="coerce")).astype(float))
     return pd.concat(frames, axis=1).mean(axis=1)
 
-df_survey_vars['avg_PIS_positive'] = _get_pis(df_pre_clean, "PIS_positive_")
-df_survey_vars['avg_PIS_negative'] = _get_pis(df_pre_clean, "PIS_negative_")
 
-def _clean_numeric(s, limit):
-    return pd.to_numeric(s.astype(str).str.strip(), errors='coerce').clip(lower=0, upper=limit)
+def _clean_numeric(s: pd.Series, limit: float) -> pd.Series:
+    return pd.to_numeric(s.astype(str).str.strip(), errors="coerce").clip(lower=0, upper=limit)
 
-if 'AP_Party_PVV_1' in df_pre_clean.columns: df_survey_vars['valence_PVV'] = _clean_numeric(df_pre_clean['AP_Party_PVV_1'], 10)
-if 'AP_Party_GL_1' in df_pre_clean.columns: df_survey_vars['valence_GL'] = _clean_numeric(df_pre_clean['AP_Party_GL_1'], 10)
-if 'lr_placement_1' in df_pre_clean.columns: df_survey_vars['lr_Ideology'] = _clean_numeric(df_pre_clean['lr_placement_1'], 10)
 
-# Extract POST Variables
-post_map = {
-    'AP_Wilders_1': 'valence_Wilders', 'AP_Agema_1': 'valence_Agema',
-    'AP_Klaver_1': 'valence_Klaver', 'AP_Timmermans_1': 'valence_Timmermans'
-}
+pre_path, post_path = _resolve_pre_post_spss(SURVEY_DIR)
+if not pre_path:
+    raise FileNotFoundError(f"No PRE .sav file found in {SURVEY_DIR}")
+
+df_pre_clean = _clean_participants(pd.read_spss(pre_path))
+df_post_clean = _clean_participants(pd.read_spss(post_path)) if post_path else pd.DataFrame()
+
+df_survey = df_pre_clean[["Participant"]].copy()
+df_survey["avg_PIS_positive"] = _get_pis(df_pre_clean, "PIS_positive_")
+df_survey["avg_PIS_negative"] = _get_pis(df_pre_clean, "PIS_negative_")
+df_survey["valence_PVV"] = _clean_numeric(df_pre_clean["AP_Party_PVV_1"], 10)
+df_survey["valence_GL"] = _clean_numeric(df_pre_clean["AP_Party_GL_1"], 10)
+df_survey["lr_Ideology"] = _clean_numeric(df_pre_clean["lr_placement_1"], 10)
+
 if not df_post_clean.empty:
-    for raw, clean in post_map.items():
-        if raw in df_post_clean.columns:
-            df_survey_vars = df_survey_vars.merge(
-                df_post_clean[['Participant', raw]].rename(columns={raw: clean}),
-                on='Participant', how='left'
-            )
-            df_survey_vars[clean] = _clean_numeric(df_survey_vars[clean], 10)
+    for raw_c, clean_c in [
+        ("AP_Wilders_1", "valence_Wilders"),
+        ("AP_Agema_1", "valence_Agema"),
+        ("AP_Klaver_1", "valence_Klaver"),
+        ("AP_Timmermans_1", "valence_Timmermans"),
+    ]:
+        df_survey = df_survey.merge(
+            df_post_clean[["Participant", raw_c]].rename(columns={raw_c: clean_c}),
+            on="Participant",
+            how="left",
+        )
+        df_survey[clean_c] = _clean_numeric(df_survey[clean_c], 10)
 
-# Create Composite & Diff Variables
-df_survey_vars['valence_Right_Politicians'] = df_survey_vars[['valence_Wilders', 'valence_Agema']].mean(axis=1)
-df_survey_vars['valence_Left_Politicians'] = df_survey_vars[['valence_Klaver', 'valence_Timmermans']].mean(axis=1)
+df_survey["valence_Right_Politicians"] = df_survey[["valence_Wilders", "valence_Agema"]].mean(axis=1)
+df_survey["valence_Left_Politicians"] = df_survey[["valence_Klaver", "valence_Timmermans"]].mean(axis=1)
 
-df_survey_vars['diff_Valence_GL_PVV'] = df_survey_vars['valence_GL'] - df_survey_vars['valence_PVV']
-df_survey_vars['diff_Valence_Left_Right_Pols'] = df_survey_vars['valence_Left_Politicians'] - df_survey_vars['valence_Right_Politicians']
-df_survey_vars['avg_PIS_overall'] = df_survey_vars[['avg_PIS_positive', 'avg_PIS_negative']].mean(axis=1)
-
-# Inner Join with FAA Data to ensure strictly valid extant participants
-df_master = pd.merge(df_faa_wide, df_survey_vars, on='Participant', how='inner')
-
-print(f"Alignment complete. Master dataset contains {len(df_master)} participants with both valid FAA and survey data.")
+df_master = df_sf_wide.merge(df_jf_wide, on="Participant", how="inner").merge(df_survey, on="Participant", how="inner")
+print(
+    f"Aligned master dataset: N = {len(df_master)} participants | "
+    f"SF trials = {len(df_sf_trials):,}, JF trials = {len(df_jf_trials):,}"
+)
 
 
-# %% Cell 3: Correlation Matrices & Table Exports (FAA vs Survey Variables)
-from scipy.stats import pearsonr
-import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
-import seaborn as sns
-from statsmodels.stats.multitest import multipletests
-
+# %% Cell 3: Label-Shuffling Permutation Correlations (5,000 Iterations) & Tables
 print("\n=============================================================================================")
-print("3. Generating Cross-Correlations, Heatmaps & LaTeX/CSV Tables")
+print(f"2. Running Label-Shuffling Permutation Correlations ({N_PERMS:,} Iterations, BH-FDR)")
 print("=============================================================================================")
 
-# TOGGLES
-SHOW_NS = False
-USE_PERMUTATION = True  
-N_PERMS = 1000          
-APPLY_FDR = True        # Toggle for False Discovery Rate (FDR) correction
 
-faa_cols = ['FAA_GL_left', 'FAA_GL_right', 'FAA_PVV_left', 'FAA_PVV_right']
-survey_base_cols = [
-    'avg_PIS_positive', 'avg_PIS_negative', 
-    'valence_GL', 'valence_PVV', 
-    'valence_Left_Politicians', 'valence_Right_Politicians',
-    'lr_Ideology'
-]
-survey_diff_cols = [
-    'diff_Valence_GL_PVV', 
-    'diff_Valence_Left_Right_Pols', 
-    'avg_PIS_overall'
-]
-
-def fmt_p_tex(p):
-    if pd.isna(p): return ""
+def get_stars(p: float) -> str:
+    if pd.isna(p):
+        return ""
     if p < 0.001:
-        base, exp = f"{p:.2e}".split('e')
-        return f"{float(base):.2f} \\times 10^{{{int(exp)}}}"
+        return "***"
+    if p < 0.01:
+        return "**"
+    if p < 0.05:
+        return "*"
+    return ""
+
+
+def fmt_p_str(p: float) -> str:
+    if p < 0.001:
+        return f"{p:.2e}"
     return f"{p:.3f}"
 
-def run_correlations_and_plot(df, cols_y, cols_x, title_base, filename_base, show_ns=False, use_permutation=False, n_perms=1000, apply_fdr=False):
-    r_matrix = np.zeros((len(cols_y), len(cols_x)))
-    p_matrix = np.zeros((len(cols_y), len(cols_x)))
-    annot_matrix = []
-    stats_list = []
-    
-    np.random.seed(42)
+
+def run_label_shuffle_correlations(
+    df: pd.DataFrame,
+    cols_y: list[str],
+    cols_x: list[str],
+    file_stem: str,
+    caption: str,
+    label: str,
+    note_desc: str,
+    n_perms: int = N_PERMS,
+    seed: int = RANDOM_SEED,
+) -> dict:
+    rng = np.random.default_rng(seed)
+    r_mat = np.full((len(cols_y), len(cols_x)), np.nan)
+    p_raw_mat = np.full_like(r_mat, np.nan)
+    rows = []
 
     for i, var_y in enumerate(cols_y):
-        row_annot = []
         for j, var_x in enumerate(cols_x):
-            valid_data = df[[var_x, var_y]].dropna()
-            
-            if len(valid_data) > 5 and valid_data.iloc[:, 0].std() > 0 and valid_data.iloc[:, 1].std() > 0:
-                x = valid_data.iloc[:, 0].values
-                y = valid_data.iloc[:, 1].values
-                
-                r_val, p_val = pearsonr(x, y)
-                
-                if use_permutation:
-                    n_subs = len(x)
-                    x_c = x - np.mean(x)
-                    y_c = y - np.mean(y)
-                    denom = np.sqrt(np.sum(x_c**2) * np.sum(y_c**2))
-                    
-                    null_r = np.zeros(n_perms)
-                    for k in range(n_perms):
-                        signs = np.random.choice([-1, 1], size=n_subs)
-                        null_cov = np.sum(signs * x_c * y_c)
-                        null_r[k] = null_cov / denom
-                    p_val = np.sum(np.abs(null_r) >= np.abs(r_val)) / n_perms
+            sub = df[[var_x, var_y]].dropna()
+            x = sub.iloc[:, 0].values
+            y = sub.iloc[:, 1].values
+            n_subs = len(sub)
 
-                r_matrix[i, j] = r_val
-                p_matrix[i, j] = p_val
-                
-                stats_list.append({'Survey_Variable': var_y, 'FAA_Condition': var_x, 'r': r_val, 'p_raw': p_val})
-            else:
-                r_matrix[i, j] = np.nan
-                p_matrix[i, j] = np.nan
-                stats_list.append({'Survey_Variable': var_y, 'FAA_Condition': var_x, 'r': np.nan, 'p_raw': np.nan})
-                
-    # Process Stats Table
-    df_stats = pd.DataFrame(stats_list).dropna()
-    
-    if apply_fdr:
-        _, p_corr, _, _ = multipletests(df_stats['p_raw'], method='fdr_bh')
-        df_stats['p_corr'] = p_corr
-        eval_p = 'p_corr'
-    else:
-        eval_p = 'p_raw'
+            r_val, p_param = pearsonr(x, y)
+            x_c = x - np.mean(x)
+            y_c = y - np.mean(y)
+            denom = np.sqrt(np.sum(x_c**2) * np.sum(y_c**2))
 
-    df_stats = df_stats.sort_values(by=eval_p, ascending=True).reset_index(drop=True)
-    
-    # Assign significance based on the evaluated p-value (raw or corrected)
-    def get_stars(p):
-        if p < 0.001: return '***'
-        elif p < 0.01: return '**'
-        elif p < 0.05: return '*'
-        return ''
-    
-    df_stats['sig'] = df_stats[eval_p].apply(get_stars)
-    
-    # Re-build annotation matrix for heatmap using standard p-value
-    for i, var_y in enumerate(cols_y):
-        row_annot = []
-        for j, var_x in enumerate(cols_x):
-            r_val = r_matrix[i, j]
-            p_val = p_matrix[i, j]
-            if not np.isnan(p_val):
-                stars = get_stars(p_val) if not show_ns else (get_stars(p_val) if p_val < 0.05 else "ns")
-                row_annot.append(f"{r_val:.2f}\n{stars}")
-            else:
-                row_annot.append("")
-        annot_matrix.append(row_annot)
+            null_r = np.empty(n_perms)
+            for k in range(n_perms):
+                null_r[k] = np.sum(x_c * rng.permutation(y_c)) / denom
+            p_perm = float((np.sum(np.abs(null_r) >= np.abs(r_val)) + 1) / (n_perms + 1))
 
-    # Plotting
-    sig_mask = np.isnan(p_matrix) if show_ns else ((p_matrix >= 0.05) | np.isnan(p_matrix))
-    final_title = f"{'All' if show_ns else 'Significant'} Cross-Correlations\n{title_base}"
-    if use_permutation: final_title += f"\n(Permutation p-values, {n_perms} iters)"
+            r_mat[i, j] = r_val
+            p_raw_mat[i, j] = p_perm
+            rows.append(
+                {
+                    "Survey_Raw": var_y,
+                    "Cond_Raw": var_x,
+                    "Survey_Variable": SURVEY_DISPLAY_LABELS[var_y],
+                    "FAA_Condition": CONDITION_DISPLAY_LABELS[var_x],
+                    "N": n_subs,
+                    "r": float(r_val),
+                    "p_param": float(p_param),
+                    "p_raw": p_perm,
+                }
+            )
 
-    plt.figure(figsize=(10, 7))
-    sns.set_theme(style="white", context="paper")
-    sns.heatmap(
-        pd.DataFrame(r_matrix, index=cols_y, columns=cols_x), 
-        mask=sig_mask, annot=np.array(annot_matrix), fmt="", cmap='RdBu_r', 
-        center=0, vmin=-1, vmax=1, square=True, linewidths=.5, 
-        cbar_kws={"shrink": .8, "label": "Pearson's r"},
-        annot_kws={"size": 10, "fontweight": "bold"}
-    )
-    plt.title(final_title, fontsize=16, pad=20, fontweight='bold')
-    plt.xticks(rotation=45, ha='right', fontsize=11)
-    plt.yticks(rotation=0, fontsize=11)
-    plt.tight_layout()
-    plt.savefig(FIGURES_DIR / f"{filename_base}.jpg", dpi=300, format='jpg', bbox_inches='tight', facecolor='white')
-    plt.show()
+    df_stats = pd.DataFrame(rows)
+    _, p_fdr, _, _ = multipletests(df_stats["p_raw"].values, method="fdr_bh")
+    df_stats["p_FDR"] = p_fdr
 
-    # Saving Tables 
-    csv_out = df_stats.copy()
-    csv_out['r'] = csv_out['r'].apply(lambda x: f"{x:.3f}")
-    csv_out['p_raw'] = csv_out['p_raw'].apply(lambda x: f"{x:.2e}" if x < 0.001 else f"{x:.3f}")
-    if apply_fdr:
-        csv_out['p_corr'] = csv_out['p_corr'].apply(lambda x: f"{x:.2e}" if x < 0.001 else f"{x:.3f}")
-    
-    csv_out.to_csv(FIGURES_DIR / f"{filename_base}_stats.csv", index=False)
-
-# LaTeX Table
-    tex_rows = ""
+    p_fdr_mat = np.full_like(r_mat, np.nan)
     for _, row in df_stats.iterrows():
-        r_val = f"{row['r']:.3f}{row['sig']}"
-        p_raw_tex = fmt_p_tex(row['p_raw'])
-        
-        # FIX: Define escaped strings outside of the f-string expressions
-        survey_var_escaped = str(row['Survey_Variable']).replace('_', '\\_')
-        faa_cond_escaped = str(row['FAA_Condition']).replace('_', '\\_')
-        
-        if apply_fdr:
-            p_corr_tex = fmt_p_tex(row['p_corr'])
-            tex_rows += f"{survey_var_escaped} & {faa_cond_escaped} & {r_val} & {p_raw_tex} & {p_corr_tex} \\\\\n"
-        else:
-            tex_rows += f"{survey_var_escaped} & {faa_cond_escaped} & {r_val} & {p_raw_tex} \\\\\n"
+        ii = cols_y.index(row["Survey_Raw"])
+        jj = cols_x.index(row["Cond_Raw"])
+        p_fdr_mat[ii, jj] = row["p_FDR"]
 
-    table_cols = "ll S[table-format=1.3] S[table-format=1.2e-2] S[table-format=1.2e-2]" if apply_fdr else "ll S[table-format=1.3] S[table-format=1.2e-2]"
-    header = "\\textbf{Survey Variable} & \\textbf{FAA Condition} & \\textbf{r} & \\textbf{$p_\\text{raw}$}"
-    if apply_fdr: header += " & \\textbf{$p_\\text{FDR}$}"
+    df_sorted = df_stats.sort_values(by=["p_FDR", "p_raw"], ascending=True, kind="mergesort").reset_index(drop=True)
+    df_sorted["sig_FDR"] = df_sorted["p_FDR"].apply(get_stars)
 
-    # Move title translation outside the f-string here too
-    title_base_escaped = title_base.replace('_', '\\_')
-
-    tex_table = (
-        "\\begin{table}[htbp]\n"
-        "\\centering\n"
-        f"\\caption{{Survey Correlations ({title_base_escaped})}}\n"
-        f"\\label{{tab:corr_{filename_base}}}\n"
-        "\\begin{threeparttable}\n"
-        f"\\begin{{tabular}}{{@{{}}{table_cols}@{{}}}}\n"
-        "\\toprule\n"
-        f"{header} \\\\\n"
-        "\\midrule\n"
-        f"{tex_rows}"
-        "\\bottomrule\n"
-        "\\end{tabular}\n"
-        "\\begin{tablenotes}\n\\footnotesize\n"
-        f"\\item \\textit{{Note.}} * $p < .05$, ** $p < .01$, *** $p < .001$. $p$-values calculated via {n_perms} permutations. Sorted from lowest to highest significance.\n"
-        "\\end{tablenotes}\n"
-        "\\end{threeparttable}\n"
-        "\\end{table}"
+    csv_df = pd.DataFrame(
+        {
+            "Survey Variable": df_sorted["Survey_Variable"],
+            "FAA Condition": df_sorted["FAA_Condition"],
+            "N": df_sorted["N"],
+            "r": df_sorted["r"].map(lambda v: f"{v:.3f}"),
+            "p_raw": df_sorted["p_raw"].map(fmt_p_str),
+            "p_FDR": df_sorted["p_FDR"].map(fmt_p_str),
+            "sig_FDR": df_sorted["sig_FDR"],
+        }
     )
-    with open(FIGURES_DIR / f"{filename_base}_stats.tex", 'w') as f:
-        f.write(tex_table)
+    csv_df.to_csv(FIGURES_DIR / f"{file_stem}.csv", index=False, encoding="utf-8-sig")
 
-# Run for Base Survey Variables
-run_correlations_and_plot(
-    df=df_master, cols_y=survey_base_cols, cols_x=faa_cols,
-    title_base="FAA vs Partisanship Metrics", filename_base=f"corr_base_survey_{BASELINE_TYPE}",
-    show_ns=SHOW_NS, use_permutation=USE_PERMUTATION, n_perms=N_PERMS, apply_fdr=APPLY_FDR
-)
-
-# Run for Diff Survey Variables
-run_correlations_and_plot(
-    df=df_master, cols_y=survey_diff_cols, cols_x=faa_cols,
-    title_base="FAA vs Aggregated Partisanship Metrics", filename_base=f"corr_diff_survey_{BASELINE_TYPE}",
-    show_ns=SHOW_NS, use_permutation=USE_PERMUTATION, n_perms=N_PERMS, apply_fdr=APPLY_FDR
-)
-
-# %% Cell 5: Post-Hoc - PIS Negative vs. Aggregated FAA Conditions (with Permutation)
-import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
-import seaborn as sns
-from scipy.stats import pearsonr
-
-print("\n=============================================================================================")
-print("5. Post-Hoc: PIS Negative vs. Aggregated FAA Conditions (w/ Sign-Flipping)")
-print("=============================================================================================")
-
-# 1. Create Aggregated Variables in df_master
-# Analysis 1: Right-Wing Statements (GL/right + PVV/right)
-df_master['FAA_Right_Statements'] = df_master[['FAA_GL_right', 'FAA_PVV_right']].mean(axis=1)
-
-# Analysis 2: Incongruent Statements (PVV/left + GL/right)
-df_master['FAA_Incongruent'] = df_master[['FAA_PVV_left', 'FAA_GL_right']].mean(axis=1)
-
-# Analysis 3: All Statements (GL/left + GL/right + PVV/left + PVV/right)
-df_master['FAA_All_Statements'] = df_master[['FAA_GL_left', 'FAA_GL_right', 'FAA_PVV_left', 'FAA_PVV_right']].mean(axis=1)
-
-# 2. Define Reusable Analysis & Plotting Function
-def run_permuted_scatter(df, x_col, y_col, x_label, y_label, title, filename):
-    print(f"\n--- Running Analysis: {title} ---")
-    
-    # Extract valid paired data
-    df_clean = df[[x_col, y_col]].dropna()
-    x = df_clean[x_col].values
-    y = df_clean[y_col].values
-    n_subs = len(df_clean)
-    
-    print(f"Valid participants: N = {n_subs}")
-    
-    if n_subs < 5:
-        print("Not enough data to run analysis.")
-        return
-
-    # Standard Pearson Correlation
-    obs_r, obs_p = pearsonr(x, y)
-
-    # Sign-Flipping Permutation Test (1000 iterations)
-    x_c = x - np.mean(x)
-    y_c = y - np.mean(y)
-    denom = np.sqrt(np.sum(x_c**2) * np.sum(y_c**2))
-
-    n_perms = 1000
-    null_r = np.zeros(n_perms)
-
-    np.random.seed(42) # Seed for reproducibility
-    for i in range(n_perms):
-        # Generate random signs (-1 or 1) for each participant
-        signs = np.random.choice([-1, 1], size=n_subs)
-        # Flip the sign of x_c (equivalent to flipping the paired product)
-        null_cov = np.sum(signs * x_c * y_c)
-        null_r[i] = null_cov / denom
-
-    # Calculate two-tailed permutation p-value
-    perm_p = np.sum(np.abs(null_r) >= np.abs(obs_r)) / n_perms
-
-    print(f"Observed Pearson r : {obs_r:.3f}")
-    print(f"Parametric p-value : {obs_p:.4f}")
-    print(f"Permutation p-value: {perm_p:.4f} (1000)")
-
-    # Visualization: Scatterplot with Regression Line
-    plt.figure(figsize=(8, 6))
-    sns.set_theme(style="whitegrid", context="talk")
-
-    # Plot using the specified distinct color palette
-    ax = sns.regplot(
-        x=x, y=y, 
-        scatter_kws={'alpha': 0.7, 's': 80, 'color': '#8e44ad', 'edgecolor': 'white'}, 
-        line_kws={'color': '#2c3e50', 'linewidth': 2, 'linestyle': '--'}
-    )
-
-    plt.title(title, pad=20, fontweight='bold')
-    plt.xlabel(x_label)
-    plt.ylabel(y_label)
-
-    # Annotate stats on the plot
-    stats_text = (
-        f"N = {n_subs}\n"
-        f"Pearson r = {obs_r:.3f}\n"
-        f"Parametric p = {obs_p:.3f}\n"
-        f"Permutation p = {perm_p:.3f}"
-    )
-
-    plt.annotate(
-        stats_text, 
-        xy=(0.05, 0.95), xycoords='axes fraction',
-        ha='left', va='top',
-        fontsize=12,
-        bbox=dict(boxstyle="round,pad=0.6", fc="white", ec="#cccccc", alpha=0.9)
-    )
-
-    sns.despine()
-    plt.tight_layout()
-
-    # Save and Show
-    save_path = FIGURES_DIR / filename
-    plt.savefig(save_path, dpi=300, format='jpg', bbox_inches='tight')
-    print(f"Scatterplot saved to: {save_path}")
-
-    plt.show()
-
-# 3. Execute the 3 Sequential Analyses
-# Constructing descriptive strings based on BASELINE_TYPE dynamically
-baseline_label = "Raw" if BASELINE_TYPE == "raw" else f"{BASELINE_TYPE.capitalize()}-baselined"
-y_axis_label = f"FAA ({baseline_label})"
-
-# --- Analysis 1: Right-Wing Statements ---
-run_permuted_scatter(
-    df=df_master,
-    x_col='avg_PIS_negative',
-    y_col='FAA_Right_Statements',
-    x_label="Average PIS Negative (1-4)",
-    y_label=y_axis_label,
-    title=f"Faces & Right-Wing Statements ({baseline_label}) vs. PIS Negative",
-    filename=f"scatter_PIS_neg_vs_Right_Statements_{BASELINE_TYPE}.jpg"
-)
-
-# --- Analysis 2: Incongruent Statements ---
-run_permuted_scatter(
-    df=df_master,
-    x_col='avg_PIS_negative',
-    y_col='FAA_Incongruent',
-    x_label="Average PIS Negative (1-4)",
-    y_label=y_axis_label,
-    title=f"Incongruent Faces & Statements ({baseline_label}) vs. PIS Negative",
-    filename=f"scatter_PIS_neg_vs_Incongruent_Statements_{BASELINE_TYPE}.jpg"
-)
-
-# --- Analysis 3: All Statements ---
-run_permuted_scatter(
-    df=df_master,
-    x_col='avg_PIS_negative',
-    y_col='FAA_All_Statements',
-    x_label="Average PIS Negative (1-4)",
-    y_label=y_axis_label,
-    title=f"All Faces & Statements ({baseline_label}) vs. PIS Negative",
-    filename=f"scatter_PIS_neg_vs_All_Statements_{BASELINE_TYPE}.jpg"
-)
-
-# %% Cell 6: PIS Negative Split and FAA Condition Means
-print("\n=============================================================================================")
-print("6. Grouping by Negative PIS & Visualising FAA Conditions")
-print("=============================================================================================")
-
-# Choose from: 'median' (50/50), 'quartile' (25/25), or 'sd' (+/- 1 SD)
-SPLIT_METHOD = 'median' 
-
-# 1. Determine Thresholds and Assign Groups
-pis_col = 'avg_PIS_negative'
-df_plot = df_master.copy()
-
-if SPLIT_METHOD == 'median':
-    thresh = df_plot[pis_col].median()
-    df_plot['PIS_Neg_Group'] = np.where(df_plot[pis_col] > thresh, 'High Neg PIS', 'Low Neg PIS')
-    print(f"Split Method: Median (Threshold: {thresh:.2f})")
-
-elif SPLIT_METHOD == 'quartile':
-    q1 = df_plot[pis_col].quantile(0.25)
-    q3 = df_plot[pis_col].quantile(0.75)
-    conditions = [
-        (df_plot[pis_col] >= q3),
-        (df_plot[pis_col] <= q1)
+    tex_rows = [
+        f"{r['Survey_Variable']} & {r['FAA_Condition']} & {r['r']:.3f}{r['sig_FDR']} & {fmt_p_str(r['p_raw'])} & {fmt_p_str(r['p_FDR'])} \\\\"
+        for _, r in df_sorted.iterrows()
     ]
-    choices = ['High Neg PIS', 'Low Neg PIS']
-    df_plot['PIS_Neg_Group'] = np.select(conditions, choices, default=np.nan)
-    print(f"Split Method: Quartiles (Low <= {q1:.2f}, High >= {q3:.2f})")
-    
-elif SPLIT_METHOD == 'sd':
-    mean_val = df_plot[pis_col].mean()
-    sd_val = df_plot[pis_col].std()
-    high_thresh = mean_val + sd_val
-    low_thresh = mean_val - sd_val
-    conditions = [
-        (df_plot[pis_col] >= high_thresh),
-        (df_plot[pis_col] <= low_thresh)
+    n_display = int(df_sorted["N"].iloc[0])
+    tex_lines = [
+        "\\begin{table}[htbp]",
+        "\\centering",
+        f"\\caption{{{caption}}}",
+        f"\\label{{{label}}}",
+        "\\begin{threeparttable}",
+        "\\begin{tabular}{@{}ll S[table-format=-1.3, table-space-text-post={***}] S[table-format=1.3] S[table-format=1.3]@{}}",
+        "\\toprule",
+        "\\textbf{Survey Variable} & \\textbf{FAA Condition} & {\\textbf{$r$}} & {\\textbf{$p_\\text{raw}$}} & {\\textbf{$p_\\text{FDR}$}} \\\\",
+        "\\midrule",
+        *tex_rows,
+        "\\bottomrule",
+        "\\end{tabular}",
+        "\\begin{tablenotes}",
+        "\\footnotesize",
+        (
+            f"\\item \\textit{{Note.}} {note_desc} ($N = {n_display}$, {len(df_sorted)} tests). "
+            f"PIS = Partisan Identity Scale; $r$ = Pearson correlation; $p_\\text{{raw}}$ = two-tailed "
+            f"label-shuffling permutation $p$ ({n_perms:,} iterations); $p_\\text{{FDR}}$ = Benjamini--Hochberg "
+            f"FDR-corrected $p$. Sorted by significance."
+        ),
+        "\\end{tablenotes}",
+        "\\end{threeparttable}",
+        "\\end{table}",
     ]
-    choices = ['High Neg PIS', 'Low Neg PIS']
-    df_plot['PIS_Neg_Group'] = np.select(conditions, choices, default=np.nan)
-    print(f"Split Method: +/- 1 SD (Low <= {low_thresh:.2f}, High >= {high_thresh:.2f})")
-else:
-    raise ValueError("Invalid SPLIT_METHOD. Choose 'median', 'quartile', or 'sd'.")
+    (FIGURES_DIR / f"{file_stem}.tex").write_text("\n".join(tex_lines) + "\n", encoding="utf-8")
 
-# Drop intermediate/NaN participants based on split
-df_plot = df_plot.dropna(subset=['PIS_Neg_Group'])
-print(f"Valid participants for plot: {len(df_plot)} "
-      f"(Low: {sum(df_plot['PIS_Neg_Group'] == 'Low Neg PIS')}, "
-      f"High: {sum(df_plot['PIS_Neg_Group'] == 'High Neg PIS')})")
+    print(f"\n--- {file_stem} (N = {n_display}, {len(df_sorted)} tests) ---")
+    print(f"  p_raw < .05: {(df_sorted['p_raw'] < 0.05).sum()}/{len(df_sorted)} | p_FDR < .05: {(df_sorted['p_FDR'] < 0.05).sum()}/{len(df_sorted)} (min p_FDR = {df_sorted['p_FDR'].min():.3f})")
+    print(csv_df[["Survey Variable", "FAA Condition", "r", "p_raw", "p_FDR"]].head(6).to_string(index=False))
 
-# 2. Reshape Data for Plotting
-faa_target_cols = ['FAA_PVV_right', 'FAA_PVV_left', 'FAA_GL_right', 'FAA_GL_left']
+    return {"r": r_mat, "p_raw": p_raw_mat, "p_fdr": p_fdr_mat, "n": n_display, "df": df_sorted}
 
-df_melt = df_plot.melt(
-    id_vars=['Participant', 'PIS_Neg_Group'],
-    value_vars=faa_target_cols,
-    var_name='Condition_Raw',
-    value_name='FAA_Value'
-).dropna(subset=['FAA_Value'])
 
-# 3. Map to clean condition names and strictly define X-axis order
-condition_map = {
-    'FAA_PVV_right': 'Congruent\nout-party',
-    'FAA_PVV_left': 'Incongruent\nout-party',
-    'FAA_GL_right': 'Incongruent\nin-party',
-    'FAA_GL_left': 'Congruent\nin-party'
-}
-
-df_melt['Condition'] = df_melt['Condition_Raw'].map(condition_map)
-x_order = [condition_map[col] for col in faa_target_cols]
-
-# 4. Plotting
-plt.figure(figsize=(11, 7))
-sns.set_theme(style="whitegrid", context="talk")
-
-# Pointplot handles Means + SE calculation. 
-# errorbar='se' forces Standard Error, capsize=0 removes whiskers, linestyle='none' removes connecting lines.
-ax = sns.pointplot(
-    data=df_melt,
-    x='Condition',
-    y='FAA_Value',
-    hue='PIS_Neg_Group',
-    order=x_order,
-    hue_order=['Low Neg PIS', 'High Neg PIS'],
-    dodge=0.3,
-    errorbar='se', 
-    capsize=0,
-    err_kws={'linewidth': 2.5},
-    markers='o',
-    linestyle='none', 
-    palette=['#34495e','#8e44ad']  # Purple & Dark Slate for slight contrast
+res_sf_corr = run_label_shuffle_correlations(
+    df=df_master,
+    cols_y=SURVEY_BASE_COLS,
+    cols_x=SF_FAA_COLS,
+    file_stem="corr_SF_politician_survey_stats",
+    caption="Survey--FAA Correlations: Statements \\& Faces (Politician-Baselined)",
+    label="tab:corr_SF_politician_survey",
+    note_desc="Statements \\& Faces task with politician-level Just Faces baseline subtraction",
 )
 
-plt.title(f"FAA Condition Means by Negative PIS ({SPLIT_METHOD.capitalize()} Split)", pad=20, fontweight='bold')
-plt.xlabel("") 
-plt.ylabel("Frontal Alpha Asymmetry (FAA)")
+res_jf_corr = run_label_shuffle_correlations(
+    df=df_master,
+    cols_y=SURVEY_BASE_COLS,
+    cols_x=JF_FAA_COLS,
+    file_stem="corr_JF_raw_survey_stats",
+    caption="Survey--FAA Correlations: Just Faces (Un-Baselined)",
+    label="tab:corr_JF_raw_survey",
+    note_desc="Just Faces task (raw un-baselined FAA)",
+)
 
-# Adjust legend
-handles, labels = ax.get_legend_handles_labels()
-plt.legend(handles=handles, labels=labels, title="Negative PIS", loc='best', frameon=True)
 
-sns.despine()
-plt.tight_layout()
-
-# Save and Show
-filename = f"pointplot_FAA_by_PIS_neg_{SPLIT_METHOD}_{BASELINE_TYPE}.jpg"
-save_path = FIGURES_DIR / filename
-plt.savefig(save_path, dpi=300, format='jpg', bbox_inches='tight', facecolor='white')
-print(f"\nPlot saved to: {save_path}\n")
-
-plt.show()
-# %% Cell 7: Pairwise Paired t-tests for FAA Conditions by PIS Group
-import itertools
-from scipy.stats import ttest_rel
-import pandas as pd
-
+# %% Cell 4: Supplemental Single-Trial LMMs (FAA ~ Condition * Survey + (1 | Participant))
 print("\n=============================================================================================")
-print("7. Pairwise Paired t-tests for FAA Conditions by Negative PIS Group")
+print("3. Supplemental Single-Trial LMMs: FAA ~ Condition * Survey + (1 | Participant)")
 print("=============================================================================================")
 
-# Ensure we have the df_plot from the previous cell with the groups defined
-if 'PIS_Neg_Group' not in df_plot.columns:
-    print("Error: 'PIS_Neg_Group' not found in df_plot. Please run Cell 6 first.")
-else:
-    # Define the conditions and their clean labels (matching Cell 6)
-    faa_target_cols = ['FAA_PVV_right', 'FAA_PVV_left', 'FAA_GL_right', 'FAA_GL_left']
-    
-    # Single-line labels for cleaner console output
-    condition_map = {
-        'FAA_PVV_right': 'Congruent out-party',
-        'FAA_PVV_left': 'Incongruent out-party',
-        'FAA_GL_right': 'Incongruent in-party',
-        'FAA_GL_left': 'Congruent in-party'
-    }
-    
-    # Generate the 6 unique pairs using combinations
-    pairs = list(itertools.combinations(faa_target_cols, 2))
-    
-    # Process both groups
-    groups = ['Low Neg PIS', 'High Neg PIS']
-    
-    for group in groups:
-        print(f"\n--- Group: {group} ---")
-        
-        # Filter the master plotting dataframe for the current group
-        df_group = df_plot[df_plot['PIS_Neg_Group'] == group]
-        print(f"Total available participants in group: {len(df_group)}")
-        
-        # Print table header
-        print(f"{'Condition 1':<25} | {'Condition 2':<25} | {'N':<4} | {'t-stat':<8} | {'p-value':<8} | {'Sig'}")
-        print("-" * 87)
-        
-        for col1, col2 in pairs:
-            # Drop NaNs for this specific pair to ensure a valid paired test
-            valid_data = df_group[[col1, col2]].dropna()
-            n_valid = len(valid_data)
-            
-            name1 = condition_map[col1]
-            name2 = condition_map[col2]
-            
-            if n_valid > 2:  # Need minimum data points to run a t-test
-                stat, p_val = ttest_rel(valid_data[col1], valid_data[col2])
-                
-                # Assign significance markers
-                if p_val < 0.001: stars = "***"
-                elif p_val < 0.01: stars = "**"
-                elif p_val < 0.05: stars = "*"
-                else: stars = "n.s."
-                
-                print(f"{name1:<25} | {name2:<25} | {n_valid:<4} | {stat:>8.3f} | {p_val:>8.4f} | {stars}")
-            else:
-                print(f"{name1:<25} | {name2:<25} | {n_valid:<4} | {'NaN':>8} | {'NaN':>8} | Not enough data")
-                
-        print("-" * 87)
 
-# %% Cell 8: JustFaces (JF) FAA - Correlations, t-tests, and Visualisations
-import itertools
-from scipy.stats import pearsonr, ttest_rel
-import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
-import seaborn as sns
+def _fit_mixedlm(formula: str, df: pd.DataFrame):
+    m = smf.mixedlm(formula, data=df, groups=df["Participant"])
+    for opt in ("powell", "nm", "lbfgs"):
+        try:
+            r = m.fit(reml=True, method=opt)
+            if r.converged and np.all(np.isfinite(r.bse_fe.values)):
+                return r
+        except Exception:
+            continue
+    return m.fit(reml=True)
 
-print("\n=============================================================================================")
-print("8. JustFaces (JF) FAA: Correlations, Median Splits, and Visualisations")
-print("=============================================================================================")
 
-# ------------------------------------------------------------------------------
-# 1. Extract un-baselined JF means per participant
-# ------------------------------------------------------------------------------
-print("Extracting participant-level un-baselined JF means...")
-jf_data = []
+# --- Just Faces Single-Trial LMMs ---
+jf_lmm_rows = []
+for col in SURVEY_BASE_COLS:
+    lbl = SURVEY_DISPLAY_LABELS[col]
+    d_s = df_master[["Participant", col]].dropna().copy()
+    d_s["z_surv"] = (d_s[col] - d_s[col].mean()) / d_s[col].std(ddof=1)
+    df_l = df_jf_trials.merge(d_s[["Participant", "z_surv"]], on="Participant", how="inner").rename(columns={"FAA_Value": "faa"})
+    res = _fit_mixedlm("faa ~ face_out * z_surv", df_l)
+    for tk, tlbl in [("z_surv", "Survey Main Effect"), ("face_out:z_surv", "Face (Out − In) × Survey")]:
+        jf_lmm_rows.append(
+            {
+                "Task": "Just Faces",
+                "Survey": lbl,
+                "Term": tlbl,
+                "N": int(df_l["Participant"].nunique()),
+                "Trials": int(len(df_l)),
+                "b": float(res.fe_params[tk]),
+                "SE": float(res.bse_fe[tk]),
+                "z": float(res.tvalues[tk]),
+                "p_raw": float(res.pvalues[tk]),
+            }
+        )
+df_jf_lmm = pd.DataFrame(jf_lmm_rows)
+df_jf_lmm["p_FDR"] = multipletests(df_jf_lmm["p_raw"].values, method="fdr_bh")[1]
 
-for subj_dir in subject_folders:
-    subject = subj_dir.name
-    if subject in EXCLUDE_SUBJECTS: continue
-    
-    jf_file = subj_dir / 'eeg' / f"{subject}_task-JustFaces_faa_{FAA_METHOD}-epo.fif"
-    
-    if jf_file.exists():
-        epochs_jf = mne.read_epochs(jf_file, preload=True, verbose=False)
-        time_mask_jf = (epochs_jf.times >= 0.0) & (epochs_jf.times <= 1.2)
-        mean_faa_jf_trials = np.mean(epochs_jf.get_data(picks='FAA')[:, 0, time_mask_jf], axis=-1)
-        
-        party_vals = {'GL': [], 'PVV': []}
-        for idx, ev_id in enumerate(epochs_jf.events[:, 2]):
-            if ev_id in JF_EVENT_MAP:
-                party, _ = JF_EVENT_MAP[ev_id]
-                party_vals[party].append(mean_faa_jf_trials[idx])
-        
-        # Map Subject to canonical "P1" formatting
-        subject_num = int(subject.replace("sub-P", ""))
-        canon_subject = f"P{subject_num}"
-        
-        jf_data.append({
-            'Participant': canon_subject,
-            'FAA_JF_PVV': np.mean(party_vals['PVV']) if party_vals['PVV'] else np.nan,
-            'FAA_JF_GL': np.mean(party_vals['GL']) if party_vals['GL'] else np.nan
-        })
+# --- Statements & Faces (Politician-Baselined) Single-Trial LMMs ---
+sf_lmm_rows = []
+for col in SURVEY_BASE_COLS:
+    lbl = SURVEY_DISPLAY_LABELS[col]
+    d_s = df_master[["Participant", col]].dropna().copy()
+    d_s["z_surv"] = (d_s[col] - d_s[col].mean()) / d_s[col].std(ddof=1)
+    df_l = df_sf_trials.merge(d_s[["Participant", "z_surv"]], on="Participant", how="inner").rename(columns={"FAA_Value": "faa"})
+    res = _fit_mixedlm("faa ~ (face_out + stmt_out + incong) * z_surv", df_l)
+    for tk, tlbl in [
+        ("z_surv", "Survey Main Effect"),
+        ("face_out:z_surv", "Face (Out − In) × Survey"),
+        ("stmt_out:z_surv", "Statement (Right − Left) × Survey"),
+        ("incong:z_surv", "Incongruence (Incong − Cong) × Survey"),
+    ]:
+        sf_lmm_rows.append(
+            {
+                "Task": "Statements & Faces",
+                "Survey": lbl,
+                "Term": tlbl,
+                "N": int(df_l["Participant"].nunique()),
+                "Trials": int(len(df_l)),
+                "b": float(res.fe_params[tk]),
+                "SE": float(res.bse_fe[tk]),
+                "z": float(res.tvalues[tk]),
+                "p_raw": float(res.pvalues[tk]),
+            }
+        )
+df_sf_lmm = pd.DataFrame(sf_lmm_rows)
+df_sf_lmm["p_FDR"] = multipletests(df_sf_lmm["p_raw"].values, method="fdr_bh")[1]
 
-df_jf = pd.DataFrame(jf_data)
+df_lmm_all = pd.concat([df_sf_lmm, df_jf_lmm], ignore_index=True)
+df_lmm_all.to_csv(FIGURES_DIR / "lmm_survey_faa_moderation.csv", index=False, encoding="utf-8-sig")
 
-# Merge with survey data from df_master
-df_jf_master = pd.merge(df_jf, df_master, on='Participant', how='inner')
-print(f"Alignment complete. N = {len(df_jf_master)} valid participants for JF analyses.\n")
+for tsk, grp in df_lmm_all.groupby("Task", sort=False):
+    n_raw = int((grp["p_raw"] < 0.05).sum())
+    n_fdr = int((grp["p_FDR"] < 0.05).sum())
+    print(f"\n--- Single-Trial LMM: {tsk} (N={grp['N'].iloc[0]}, Trials={grp['Trials'].iloc[0]:,}, {len(grp)} tests) | p_raw<.05: {n_raw}, p_FDR<.05: {n_fdr} (min p_FDR={grp['p_FDR'].min():.3f}) ---")
+    print(grp.sort_values("p_raw")[["Survey", "Term", "b", "SE", "z", "p_raw", "p_FDR"]].head(6).to_string(index=False))
 
-# ------------------------------------------------------------------------------
-# 2. Correlation Matrices (Permutation Tests)
-# ------------------------------------------------------------------------------
-jf_cols = ['FAA_JF_GL', 'FAA_JF_PVV']
-
-print("--- Running Cross-Correlations: JF Conditions vs. Survey Metrics ---")
-
-# Plot 1: Base Survey Variables
-run_correlations_and_plot(
-    df=df_jf_master,
-    cols_y=survey_base_cols,
-    cols_x=jf_cols,
-    title_base="JustFaces (JF) FAA vs. Base Survey Metrics",
-    filename_base="heatmap_jf_base_survey",
-    show_ns=SHOW_NS,
-    use_permutation=USE_PERMUTATION,
-    n_perms=N_PERMS
-)
-
-# Plot 2: Diff Survey Variables
-run_correlations_and_plot(
-    df=df_jf_master,
-    cols_y=survey_diff_cols,
-    cols_x=jf_cols,
-    title_base="JustFaces (JF) FAA vs. In/Out Party Differences",
-    filename_base="heatmap_jf_diff_survey",
-    show_ns=SHOW_NS,
-    use_permutation=USE_PERMUTATION,
-    n_perms=N_PERMS
-)
-
-# ------------------------------------------------------------------------------
-# 3. Median Split on Negative PIS & Pairwise T-Tests
-# ------------------------------------------------------------------------------
-print("\n--- Running Pairwise t-tests (JF GL vs JF PVV) by Negative PIS Group ---")
-
-# Define Split
-thresh = df_jf_master['avg_PIS_negative'].median()
-df_jf_master['PIS_Neg_Group'] = np.where(df_jf_master['avg_PIS_negative'] > thresh, 'High Neg PIS', 'Low Neg PIS')
-
-print(f"Split Method: Median (Threshold: {thresh:.2f})")
-
-groups = ['Low Neg PIS', 'High Neg PIS']
-
-for group in groups:
-    print(f"\n--- Group: {group} ---")
-    df_group = df_jf_master[df_jf_master['PIS_Neg_Group'] == group]
-    
-    print(f"{'Condition 1':<20} | {'Condition 2':<20} | {'N':<4} | {'t-stat':<8} | {'p-value':<8} | {'Sig'}")
-    print("-" * 75)
-    
-    valid_data = df_group[['FAA_JF_GL', 'FAA_JF_PVV']].dropna()
-    n_valid = len(valid_data)
-    
-    if n_valid > 2:
-        stat, p_val = ttest_rel(valid_data['FAA_JF_GL'], valid_data['FAA_JF_PVV'])
-        
-        if p_val < 0.001: stars = "***"
-        elif p_val < 0.01: stars = "**"
-        elif p_val < 0.05: stars = "*"
-        else: stars = "n.s."
-        
-        print(f"{'In-party (GL)':<20} | {'Out-party (PVV)':<20} | {n_valid:<4} | {stat:>8.3f} | {p_val:>8.4f} | {stars}")
-    else:
-        print(f"{'In-party (GL)':<20} | {'Out-party (PVV)':<20} | {n_valid:<4} | {'NaN':>8} | {'NaN':>8} | Not enough data")
-    print("-" * 75)
-
-# ------------------------------------------------------------------------------
-# 4. Visualise JF FAA by Negative PIS Split (Pointplot)
-# ------------------------------------------------------------------------------
-# Reshape for plotting
-df_melt_jf = df_jf_master.melt(
-    id_vars=['Participant', 'PIS_Neg_Group'],
-    value_vars=['FAA_JF_PVV', 'FAA_JF_GL'],
-    var_name='Condition_Raw',
-    value_name='FAA_Value'
-).dropna(subset=['FAA_Value'])
-
-# Map to clean condition names and strictly define X-axis order
-condition_map_jf = {
-    'FAA_JF_PVV': 'Out-party',
-    'FAA_JF_GL': 'In-party'
-}
-df_melt_jf['Condition'] = df_melt_jf['Condition_Raw'].map(condition_map_jf)
-x_order_jf = [condition_map_jf['FAA_JF_PVV'], condition_map_jf['FAA_JF_GL']]
-
-plt.figure(figsize=(8, 6))
-sns.set_theme(style="whitegrid", context="talk")
-
-ax = sns.pointplot(
-    data=df_melt_jf,
-    x='Condition',
-    y='FAA_Value',
-    hue='PIS_Neg_Group',
-    order=x_order_jf,
-    hue_order=['Low Neg PIS', 'High Neg PIS'],
-    dodge=0.2, 
-    errorbar='se', 
-    capsize=0,
-    err_kws={'linewidth': 2.5},
-    markers='o',
-    linestyle='none', 
-    palette=['#34495e','#8e44ad']
-)
-
-plt.title("JustFaces (JF) FAA Means by Negative PIS (Median Split)", pad=20, fontweight='bold')
-plt.xlabel("")
-plt.ylabel("Raw Frontal Alpha Asymmetry (FAA)")
-
-handles, labels = ax.get_legend_handles_labels()
-plt.legend(handles=handles, labels=labels, title="Negative PIS", loc='lower right', frameon=True,
-    fontsize='small',         # Makes the category labels smaller
-    title_fontsize='small',   # Makes the "Negative PIS" title smaller
-    labelspacing=0.3,         # Reduces vertical space between rows
-    handletextpad=0.4         # Reduces horizontal space between marker and text            
-           )
-
-sns.despine()
-plt.tight_layout()
-
-# Save 
-save_path = FIGURES_DIR / "pointplot_FAA_JF_by_PIS_neg_median.jpg"
-plt.savefig(save_path, dpi=300, format='jpg', bbox_inches='tight', facecolor='white')
-
-plt.show()
-# %% Cell 9: Post-Hoc - PIS Negative vs. Aggregated JF FAA (with Permutation)
-print("\n=============================================================================================")
-print("9. Post-Hoc: PIS Negative vs. Aggregated JustFaces (JF) FAA (w/ Sign-Flipping)")
-print("=============================================================================================")
-
-# 1. Create Aggregated JF Variable in df_jf_master
-# Averages the raw FAA for GL and PVV faces together for each participant
-df_jf_master['FAA_JF_All'] = df_jf_master[['FAA_JF_GL', 'FAA_JF_PVV']].mean(axis=1)
-
-# 2. Run Permuted Scatterplot
-# Note: This relies on the `run_permuted_scatter` function defined in Cell 5. 
-# Ensure Cell 5 has been run in your kernel before executing this cell.
-
-try:
-    run_permuted_scatter(
-        df=df_jf_master,
-        x_col='avg_PIS_negative',
-        y_col='FAA_JF_All',
-        x_label="Average PIS Negative (1-4)",
-        y_label="Raw FAA (All JF Faces)",
-        title="JustFaces FAA (All Faces) vs. PIS Negative",
-        filename="scatter_PIS_neg_vs_JF_All.jpg"
+# Export LaTeX table for SF Single-Trial LMM Moderation
+sf_st_sorted = df_sf_lmm.sort_values(by=["p_FDR", "p_raw"], ascending=True, kind="mergesort")
+tex_lmm_rows = []
+for _, r in sf_st_sorted.iterrows():
+    term_tex = str(r["Term"]).replace("−", "--").replace("×", "$\\times$")
+    tex_lmm_rows.append(
+        f"{r['Survey']} & {term_tex} & {r['b']:.3f}{get_stars(r['p_FDR'])} & {r['SE']:.3f} & {r['z']:.2f} & {fmt_p_str(r['p_raw'])} & {fmt_p_str(r['p_FDR'])} \\\\"
     )
-except NameError:
-    print("Error: 'run_permuted_scatter' is not defined. Please run Cell 5 first so the function is in memory.")
 
-# %% Cell 10: Permutation Independent Samples t-test (High vs. Low Neg PIS on Aggregated JF)
+tex_lmm_lines = [
+    "\\begin{table}[htbp]",
+    "\\centering",
+    "\\caption{Single-Trial LMM Survey Moderation of Statements \\& Faces FAA (Politician-Baselined)}",
+    "\\label{tab:lmm_survey_faa_moderation}",
+    "\\begin{threeparttable}",
+    "\\scriptsize",
+    "\\begin{tabular}{@{}ll S[table-format=-1.3, table-space-text-post={***}] S[table-format=1.3] S[table-format=-1.2] S[table-format=1.3] S[table-format=1.3]@{}}",
+    "\\toprule",
+    "\\textbf{Survey Predictor} & \\textbf{Effect Term} & {\\textbf{$b$}} & {\\textbf{SE}} & {\\textbf{$z$}} & {\\textbf{$p_\\text{raw}$}} & {\\textbf{$p_\\text{FDR}$}} \\\\",
+    "\\midrule",
+    *tex_lmm_rows,
+    "\\bottomrule",
+    "\\end{tabular}",
+    "\\begin{tablenotes}",
+    "\\footnotesize",
+    (
+        f"\\item \\textit{{Note.}} Single-trial random-intercept LMMs ($N = {int(sf_st_sorted['N'].iloc[0])}$, "
+        f"{int(sf_st_sorted['Trials'].iloc[0]):,} trials) predicting politician-baselined Statements \\& Faces FAA from "
+        f"orthogonal Face Party, Statement Party, and Incongruence contrasts, each standardized survey predictor, "
+        f"and their interactions. BH-FDR applied across all 28 tests. Sorted by significance."
+    ),
+    "\\end{tablenotes}",
+    "\\end{threeparttable}",
+    "\\end{table}",
+]
+(FIGURES_DIR / "lmm_survey_faa_moderation.tex").write_text("\n".join(tex_lmm_lines) + "\n", encoding="utf-8")
+
+
+# %% Cell 5: Master 2-Panel Heatmap Figure
 print("\n=============================================================================================")
-print("10. Permutation Independent Samples t-test: High vs. Low Neg PIS on Aggregated JF FAA")
+print("4. Rendering Master 2-Panel Survey-FAA Correlation Heatmap")
 print("=============================================================================================")
 
-# 1. Define groups based on existing split from Cell 8
-group_high = df_jf_master[df_jf_master['PIS_Neg_Group'] == 'High Neg PIS']['FAA_JF_All'].dropna().values
-group_low = df_jf_master[df_jf_master['PIS_Neg_Group'] == 'Low Neg PIS']['FAA_JF_All'].dropna().values
 
-n_high = len(group_high)
-n_low = len(group_low)
-obs_diff = np.mean(group_high) - np.mean(group_low)
+def _blend_ns_color(rgb: np.ndarray) -> np.ndarray:
+    return NS_COLOR_WEIGHT * rgb + (1.0 - NS_COLOR_WEIGHT) * NS_GREY_RGB
 
-print(f"High Neg PIS (n={n_high}): Mean={np.mean(group_high):.4f}")
-print(f"Low Neg PIS  (n={n_low}): Mean={np.mean(group_low):.4f}")
-print(f"Observed Difference: {obs_diff:.4f}")
 
-# 2. Permutation Test (Difference of Means)
-# We combine data and shuffle group labels
-combined_data = np.concatenate([group_high, group_low])
-n_perms = 1000
-perm_diffs = np.zeros(n_perms)
+def _is_dark_rgb(rgb: np.ndarray) -> bool:
+    return float(0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) < 0.46
 
-np.random.seed(42)
-for i in range(n_perms):
-    np.random.shuffle(combined_data)
-    # Re-split into two groups of original sizes
-    perm_high = combined_data[:n_high]
-    perm_low = combined_data[n_high:]
-    perm_diffs[i] = np.mean(perm_high) - np.mean(perm_low)
 
-# Two-tailed p-value
-perm_p = np.sum(np.abs(perm_diffs) >= np.abs(obs_diff)) / n_perms
+plt.rcParams.update({"font.family": "DejaVu Sans", "axes.edgecolor": "#777777", "axes.linewidth": 0.9})
+cmap = plt.get_cmap("RdBu_r")
+norm = mcolors.TwoSlopeNorm(vmin=HEATMAP_VMIN, vcenter=0.0, vmax=HEATMAP_VMAX)
 
-print(f"\nPermutation p-value ({n_perms} iterations): {perm_p:.4f}")
-
-# %% Cell 11: Final Aggregated Task T-tests (Between and Within PIS Groups)
-import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
-import seaborn as sns
-from scipy.stats import pearsonr
-import itertools
-
-print("\n=============================================================================================")
-print("11. Permutation t-tests & Visualisations: SF Conditions (Between & Within Groups)")
-print("=============================================================================================")
-
-# 1. Prepare the Master Data with Overall Aggregates
-df_end = df_jf_master.copy()
-
-# Ensure we have JF_All, SF_All, and the Differences
-df_end['JF_All'] = df_end[['FAA_JF_GL', 'FAA_JF_PVV']].mean(axis=1)
-df_end['SF_All'] = df_end[['FAA_GL_left', 'FAA_GL_right', 'FAA_PVV_left', 'FAA_PVV_right']].mean(axis=1)
-df_end['SF_minus_JF'] = df_end['SF_All'] - df_end['JF_All']
-
-# Difference scores per party (kept for reference)
-df_end['SF_GL'] = df_end[['FAA_GL_left', 'FAA_GL_right']].mean(axis=1)
-df_end['SF_PVV'] = df_end[['FAA_PVV_left', 'FAA_PVV_right']].mean(axis=1)
-df_end['Diff_GL'] = df_end['SF_GL'] - df_end['FAA_JF_GL']
-df_end['Diff_PVV'] = df_end['SF_PVV'] - df_end['FAA_JF_PVV']
-
-# Refresh Median Split to ensure strict categorization
-thresh = df_end['avg_PIS_negative'].median()
-df_end['PIS_Neg_Group'] = np.where(df_end['avg_PIS_negative'] > thresh, 'High Neg PIS', 'Low Neg PIS')
-
-N_PERMS = 1000
-
-# -------------------------------------------------------------------------
-# A. Visualise SF FAA by Negative PIS Split (Pointplot)
-# -------------------------------------------------------------------------
-print("--- Generating SF Conditions Pointplot ---")
-sf_cols = ['FAA_GL_left', 'FAA_GL_right', 'FAA_PVV_left', 'FAA_PVV_right']
-
-df_melt_sf = df_end.melt(
-    id_vars=['Participant', 'PIS_Neg_Group'],
-    value_vars=sf_cols,
-    var_name='Condition_Raw',
-    value_name='FAA_Value'
-).dropna(subset=['FAA_Value'])
-
-condition_map_sf = {
-    'FAA_GL_left': 'In-party Face\nCongruent',
-    'FAA_GL_right': 'In-party Face\nIncongruent',
-    'FAA_PVV_left': 'Out-party Face\nIncongruent',
-    'FAA_PVV_right': 'Out-party Face\nCongruent'
-}
-df_melt_sf['Condition'] = df_melt_sf['Condition_Raw'].map(condition_map_sf)
-x_order_sf = [condition_map_sf[col] for col in sf_cols]
-
-plt.figure(figsize=(10, 6))
-sns.set_theme(style="whitegrid", context="talk")
-
-ax = sns.pointplot(
-    data=df_melt_sf,
-    x='Condition',
-    y='FAA_Value',
-    hue='PIS_Neg_Group',
-    order=x_order_sf,
-    hue_order=['Low Neg PIS', 'High Neg PIS'],
-    dodge=0.2, 
-    errorbar='se', 
-    capsize=0,
-    err_kws={'linewidth': 2.5},
-    markers='o',
-    linestyle='none', 
-    palette=['#34495e','#8e44ad']
-)
-
-plt.title("StatementsFaces (SF) FAA Means by Negative PIS (Median Split)", pad=20, fontweight='bold')
-plt.xlabel("")
-plt.ylabel("Frontal Alpha Asymmetry (FAA)")
-
-handles, labels = ax.get_legend_handles_labels()
-plt.legend(handles=handles, labels=labels, title="Negative PIS", loc='best', frameon=True,
-    fontsize='small', title_fontsize='small', labelspacing=0.3, handletextpad=0.4)
-
-sns.despine()
-plt.tight_layout()
-
-save_path = FIGURES_DIR / "pointplot_FAA_SF_by_PIS_neg_median.jpg"
-plt.savefig(save_path, dpi=300, format='jpg', bbox_inches='tight', facecolor='white')
-plt.show()
-
-# -------------------------------------------------------------------------
-# B. Independent T-Tests: High vs Low PIS (Between-Subjects)
-# -------------------------------------------------------------------------
-def run_indep_perm_ttest(df, target_col):
-    grp_high = df[df['PIS_Neg_Group'] == 'High Neg PIS'][target_col].dropna().values
-    grp_low = df[df['PIS_Neg_Group'] == 'Low Neg PIS'][target_col].dropna().values
-    
-    obs_diff = np.mean(grp_high) - np.mean(grp_low)
-    pooled_sd = np.sqrt(((len(grp_high)-1)*np.var(grp_high) + (len(grp_low)-1)*np.var(grp_low)) / (len(grp_high) + len(grp_low) - 2))
-    d = obs_diff / pooled_sd if pooled_sd != 0 else np.nan
-    
-    combined = np.concatenate([grp_high, grp_low])
-    n_high = len(grp_high)
-    
-    perm_diffs = np.zeros(N_PERMS)
-    np.random.seed(42)
-    for i in range(N_PERMS):
-        np.random.shuffle(combined)
-        perm_diffs[i] = np.mean(combined[:n_high]) - np.mean(combined[n_high:])
-        
-    p_val = np.sum(np.abs(perm_diffs) >= np.abs(obs_diff)) / N_PERMS
-    return obs_diff, d, p_val
-
-between_results = []
-metrics = ['JF_All', 'SF_All', 'SF_minus_JF']
-labels = ['JF Only (All)', 'SF Only (All)', 'SF - JF (Difference)']
-
-for metric, label in zip(metrics, labels):
-    diff, d, p = run_indep_perm_ttest(df_end, metric)
-    between_results.append({'Metric': label, 'Delta (High - Low)': diff, 'd': d, 'p_raw': p})
-
-df_between = pd.DataFrame(between_results)
-
-# -------------------------------------------------------------------------
-# C. Paired T-Tests: Within-Subject Condition Contrasts (For Both Groups)
-# -------------------------------------------------------------------------
-def run_paired_perm_ttest(df, col_A, col_B):
-    valid = df[[col_A, col_B]].dropna()
-    diffs = valid[col_A].values - valid[col_B].values
-    n = len(diffs)
-    
-    if n < 3: return np.nan, np.nan, np.nan
-    
-    obs_mean = np.mean(diffs)
-    d = obs_mean / np.std(diffs, ddof=1)
-    
-    perm_means = np.zeros(N_PERMS)
-    np.random.seed(42)
-    for i in range(N_PERMS):
-        signs = np.random.choice([-1, 1], size=n)
-        perm_means[i] = np.mean(diffs * signs)
-        
-    p_val = np.sum(np.abs(perm_means) >= np.abs(obs_mean)) / N_PERMS
-    return obs_mean, d, p_val
-
-# Define the contrasts: 1 JF pair + 6 pairwise combinations of the 4 SF conditions
-paired_contrasts = [
-    ('FAA_JF_GL', 'FAA_JF_PVV', 'JF: GL vs PVV'),
-    ('FAA_GL_left', 'FAA_GL_right', 'SF: GL Left vs GL Right'),
-    ('FAA_GL_left', 'FAA_PVV_left', 'SF: GL Left vs PVV Left'),
-    ('FAA_GL_left', 'FAA_PVV_right', 'SF: GL Left vs PVV Right'),
-    ('FAA_GL_right', 'FAA_PVV_left', 'SF: GL Right vs PVV Left'),
-    ('FAA_GL_right', 'FAA_PVV_right', 'SF: GL Right vs PVV Right'),
-    ('FAA_PVV_left', 'FAA_PVV_right', 'SF: PVV Left vs PVV Right')
+panels = [
+    {
+        "title": f"A. Just Faces\nNot Baselined\n(N = {res_jf_corr['n']})",
+        "cols": JF_FAA_COLS,
+        "res": res_jf_corr,
+    },
+    {
+        "title": f"B. Statements & Faces\nPolitician-Baselined\n(N = {res_sf_corr['n']})",
+        "cols": SF_FAA_COLS,
+        "res": res_sf_corr,
+    },
 ]
 
-within_results = []
-for group in ['Low Neg PIS', 'High Neg PIS']:
-    grp_df = df_end[df_end['PIS_Neg_Group'] == group]
-    for colA, colB, label in paired_contrasts:
-        diff, d, p = run_paired_perm_ttest(grp_df, colA, colB)
-        within_results.append({'Group': group, 'Contrast': label, 'Delta': diff, 'd': d, 'p_raw': p})
+y_labels = [SURVEY_DISPLAY_LABELS[c] for c in SURVEY_BASE_COLS]
+n_rows = len(y_labels)
+cell_in = 0.72
+gap_panel_in = 0.95
+gap_cbar_in = 0.55
+cbar_w_in = 0.28
+left_in = 2.45
+right_in = 0.90
+top_in = 1.85
+bottom_in = 1.55
 
-df_within = pd.DataFrame(within_results)
+panel_widths = [len(p["cols"]) * cell_in for p in panels]
+panel_h_in = n_rows * cell_in
+fig_w_in = left_in + sum(panel_widths) + gap_panel_in + gap_cbar_in + cbar_w_in + right_in
+fig_h_in = bottom_in + panel_h_in + top_in
 
-# -------------------------------------------------------------------------
-# D. Export Functions (LaTeX and CSV)
-# -------------------------------------------------------------------------
-def get_stars(p):
-    if p < 0.001: return '***'
-    elif p < 0.01: return '**'
-    elif p < 0.05: return '*'
-    return ''
+fig = plt.figure(figsize=(fig_w_in, fig_h_in), facecolor="white")
+axes = []
+x_cur = left_in
+for idx, pw in enumerate(panel_widths):
+    ax = fig.add_axes([x_cur / fig_w_in, bottom_in / fig_h_in, pw / fig_w_in, panel_h_in / fig_h_in])
+    axes.append(ax)
+    x_cur += pw + (gap_panel_in if idx == 0 else 0.0)
 
-# 1. Export Between-Subjects Table
-df_between_out = df_between.copy()
-df_between_out['sig'] = df_between_out['p_raw'].apply(get_stars)
-df_between_out.to_csv(FIGURES_DIR / 'ttest_Between_PIS_Aggregates.csv', index=False)
+cbar_ax = fig.add_axes([(x_cur + gap_cbar_in) / fig_w_in, bottom_in / fig_h_in, cbar_w_in / fig_w_in, panel_h_in / fig_h_in])
 
-tex_between = (
-    "\\begin{table}[htbp]\n"
-    "\\centering\n"
-    "\\caption{Independent Permutation t-tests: High vs Low Negative PIS on Aggregated Metrics}\n"
-    "\\label{tab:ttest_between_pis_agg}\n"
-    "\\begin{threeparttable}\n"
-    "\\begin{tabular}{@{}l S[table-format=1.3] S[table-format=1.2] S[table-format=1.2e-2]@{}}\n"
-    "\\toprule\n"
-    "\\textbf{Metric} & \\textbf{$\\Delta$ (High - Low)} & \\textbf{d} & \\textbf{$p_\\text{raw}$} \\\\\n"
-    "\\midrule\n"
+for pidx, (ax, pinfo) in enumerate(zip(axes, panels)):
+    r_m = pinfo["res"]["r"]
+    p_m = pinfo["res"]["p_raw"]
+    pf_m = pinfo["res"]["p_fdr"]
+    n_c = len(pinfo["cols"])
+
+    rgb_grid = np.ones((n_rows, n_c, 3), dtype=float)
+    for i in range(n_rows):
+        for j in range(n_c):
+            base_rgb = np.array(cmap(norm(np.clip(r_m[i, j], HEATMAP_VMIN, HEATMAP_VMAX)))[:3])
+            rgb_grid[i, j] = base_rgb if p_m[i, j] < 0.05 else _blend_ns_color(base_rgb)
+
+    ax.imshow(rgb_grid, aspect="equal", interpolation="nearest", zorder=1)
+    ax.set_xticks(np.arange(-0.5, n_c, 1), minor=True)
+    ax.set_yticks(np.arange(-0.5, n_rows, 1), minor=True)
+    ax.grid(which="minor", color="white", linestyle="-", linewidth=1.1, zorder=2)
+    ax.tick_params(which="minor", bottom=False, left=False)
+
+    for i in range(n_rows):
+        for j in range(n_c):
+            rv, pv, pfv = r_m[i, j], p_m[i, j], pf_m[i, j]
+            if pv < 0.05:
+                stars = get_stars(pv)
+                fdr_tag = "\n(FDR)" if pfv < 0.05 else ""
+                txt_col = "white" if _is_dark_rgb(rgb_grid[i, j]) else "#111111"
+                ax.text(j, i, f"{rv:.2f}{stars}{fdr_tag}", ha="center", va="center", fontsize=8.8, fontweight="bold", color=txt_col, zorder=5)
+                ax.add_patch(Rectangle((j - 0.5, i - 0.5), 1.0, 1.0, fill=False, edgecolor="#111111", linewidth=1.5, zorder=4))
+            else:
+                ax.text(j, i, f"{rv:.2f}", ha="center", va="center", fontsize=8.2, color="#666666", zorder=3)
+
+    ax.set_xticks(np.arange(n_c))
+    ax.set_xticklabels([CONDITION_DISPLAY_LABELS[c] for c in pinfo["cols"]], rotation=32, ha="right", rotation_mode="anchor", fontsize=9.0)
+    ax.tick_params(axis="x", length=3, pad=4)
+
+    ax.set_yticks(np.arange(n_rows))
+    if pidx == 0:
+        ax.set_yticklabels(y_labels, fontsize=9.8)
+        ax.set_ylabel("Survey Variable", fontsize=11.0, fontweight="bold", labelpad=10)
+        ax.tick_params(axis="y", length=3, pad=4)
+    else:
+        ax.set_yticklabels([])
+        ax.tick_params(axis="y", length=0)
+
+    for spine in ax.spines.values():
+        spine.set_visible(True)
+        spine.set_edgecolor("#666666")
+        spine.set_linewidth(0.95)
+    ax.set_title(pinfo["title"], fontsize=10.2, fontweight="bold", pad=12, linespacing=1.28)
+
+sm = ScalarMappable(norm=norm, cmap=cmap)
+sm.set_array([])
+cbar = fig.colorbar(sm, cax=cbar_ax)
+cbar.set_label("Pearson's r", fontsize=10.8, fontweight="bold", labelpad=10)
+cbar.set_ticks([-0.50, -0.25, 0.0, 0.25, 0.50])
+cbar.ax.tick_params(labelsize=9.4)
+cbar.outline.set_edgecolor("#666666")
+cbar.outline.set_linewidth(0.9)
+
+pos0, pos1 = axes[0].get_position(), axes[-1].get_position()
+xc = 0.5 * (pos0.x0 + pos1.x1)
+fig.text(xc, 0.968, "Survey–FAA Cross-Correlations in Study 1", ha="center", va="top", fontsize=13.0, fontweight="bold", color="#111111")
+fig.text(
+    xc,
+    0.922,
+    f"Label-shuffling permutation tests ({N_PERMS:,} iterations)  |  Full color & bold: $p_{{\\mathrm{{raw}}}} < .05$ (*)  |  Greyed out: n.s.",
+    ha="center",
+    va="top",
+    fontsize=9.2,
+    color="#333333",
 )
-for _, row in df_between_out.iterrows():
-    p_tex = fmt_p_tex(row['p_raw'])
-    tex_between += f"{row['Metric']} & {row['Delta (High - Low)']:.3f} & {row['d']:.2f} & {p_tex}{row['sig']} \\\\\n"
-tex_between += (
-    "\\bottomrule\n\\end{tabular}\n"
-    "\\begin{tablenotes}\n\\footnotesize\n"
-    f"\\item \\textit{{Note.}} Positive $\\Delta$ indicates higher FAA for High Neg PIS group. $p$-values calculated via {N_PERMS} permutations.\n"
-    "\\end{tablenotes}\n"
-    "\\end{threeparttable}\n"
-    "\\end{table}"
-)
-with open(FIGURES_DIR / 'ttest_Between_PIS_Aggregates.tex', 'w') as f: f.write(tex_between)
+fig.text(xc, 0.022, "FAA Condition", ha="center", va="bottom", fontsize=11.0, fontweight="bold", color="#111111")
 
-# 2. Export Within-Subjects Table
-df_within_out = df_within.copy()
-df_within_out['sig'] = df_within_out['p_raw'].apply(get_stars)
-df_within_out.to_csv(FIGURES_DIR / 'ttest_Within_PIS_Contrasts.csv', index=False)
+fig_path = FIGURES_DIR / "heatmap_survey_faa_correlations_master.jpg"
+fig.savefig(fig_path, dpi=300, format="jpg", bbox_inches="tight", pad_inches=0.22, facecolor="white")
+if INTERACTIVE_SESSION:
+    plt.show()
+else:
+    plt.close(fig)
 
-tex_within = (
-    "\\begin{table}[htbp]\n"
-    "\\centering\n"
-    "\\caption{Paired Permutation Contrasts within PIS Groups}\n"
-    "\\label{tab:ttest_within_pis}\n"
-    "\\begin{threeparttable}\n"
-    "\\begin{tabular}{@{}ll S[table-format=1.3] S[table-format=1.2] S[table-format=1.2e-2]@{}}\n"
-    "\\toprule\n"
-    "\\textbf{Group} & \\textbf{Contrast} & \\textbf{$\\Delta$} & \\textbf{d} & \\textbf{$p_\\text{raw}$} \\\\\n"
-    "\\midrule\n"
-)
-for _, row in df_within_out.iterrows():
-    p_tex = fmt_p_tex(row['p_raw'])
-    tex_within += f"{row['Group']} & {row['Contrast']} & {row['Delta']:.3f} & {row['d']:.2f} & {p_tex}{row['sig']} \\\\\n"
-tex_within += (
-    "\\bottomrule\n\\end{tabular}\n"
-    "\\begin{tablenotes}\n\\footnotesize\n"
-    f"\\item \\textit{{Note.}} $\\Delta$ represents the mean difference (First listed condition - Second listed condition). $p$-values calculated via {N_PERMS} permutations.\n"
-    "\\end{tablenotes}\n"
-    "\\end{threeparttable}\n"
-    "\\end{table}"
-)
-with open(FIGURES_DIR / 'ttest_Within_PIS_Contrasts.tex', 'w') as f: f.write(tex_within)
-
-print(f"Successfully saved SF condition pointplot and updated t-test tables to {FIGURES_DIR}.")
-
-#%%
+print(f"\nSaved Master Heatmap: {fig_path}")
+print(f"All publication tables & figure saved to: {FIGURES_DIR}")
+print("=============================================================================================")
+# %%

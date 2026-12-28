@@ -1,6 +1,5 @@
 # %% #######################################################################################################################
 # The goal of this script is to run Multiverse analysis and find the combination of specifications that increases validation effect size
-# Gustavo Couto de Jesus | @gustavocjesus.bsky.social | www.linkedin.com/in/gustavocj | https://github.com/GustavoCoutoJesus
 ############################################################################################################################
 
 # %% Master Multiverse Analysis: Manipulation Check (Angry vs Happy Non-Pols)

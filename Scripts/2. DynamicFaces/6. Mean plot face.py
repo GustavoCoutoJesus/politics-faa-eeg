@@ -1,7 +1,6 @@
 # %% #######################################################################################################################
 # The goal of this script is to produce a Jitter Plot of Average FAA per Condition with EMMs and CIs/SEs
 # Extracts single-trial FAA, aggregates to participant means, loads EMMs/Contrasts
-# Gustavo Couto de Jesus | @gustavocjesus.bsky.social | www.linkedin.com/in/gustavocj | https://github.com/GustavoCoutoJesus
 ############################################################################################################################
 
 import os

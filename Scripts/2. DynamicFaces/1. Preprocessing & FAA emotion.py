@@ -1,6 +1,5 @@
 # %% #######################################################################################################################
 # The goal of this script is to preprocess the raw data and prepare it for data analysis
-# Gustavo Couto de Jesus | @gustavocjesus.bsky.social | www.linkedin.com/in/gustavocj | https://github.com/GustavoCoutoJesus
 ############################################################################################################################
 
 # %% Cell 1: Preprocessing, Continuous Cleaning, and Quality Reporting

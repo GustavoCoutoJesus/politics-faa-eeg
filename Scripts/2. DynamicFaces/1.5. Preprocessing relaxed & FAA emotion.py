@@ -2,7 +2,6 @@
 # The goal of this script is to preprocess the raw data and prepare it for data analysis
 # This version has relaxed its RANSAC, autorej, and has manually excluded channels to be included in ICA
 # We also apply IQR-based exclusions for extreme alpha power in F3 or F4
-# Gustavo Couto de Jesus | @gustavocjesus.bsky.social | www.linkedin.com/in/gustavocj | https://github.com/GustavoCoutoJesus
 ############################################################################################################################
 
 # %% Cell 1: Preprocessing, Continuous Cleaning, and Quality Reporting

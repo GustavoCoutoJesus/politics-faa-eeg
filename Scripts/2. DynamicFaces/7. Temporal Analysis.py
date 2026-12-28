@@ -20,12 +20,12 @@ BATCH_NAME = "Batch_01_Emotion_VirtualCz_8-12Hz"
 FAA_METHOD = "diff"
 EXCLUSION_CRITERION = "Strict"  # Options: "Strict", "Lenient", or "None"
 
-PROJECT_FOLDER = Path("C:/Users/gcoutod/OneDrive - UvA/Amsterdam Team/Research/Projects - Gustavo/Politics_EEG/TYP/analysis")
+PROJECT_FOLDER = Path("DEFINE YOUR FOLDER NAME HERE")
 DERIVATIVES_DIR = PROJECT_FOLDER / 'bids_emotion' / 'derivatives'
 PROCESSED_DIR = DERIVATIVES_DIR / 'processed' / BATCH_NAME
 QC_DIR = DERIVATIVES_DIR / 'quality_check' / BATCH_NAME
 
-# Temporal Directory for simplified Maaike Emotion analysis
+# Temporal Directory for simplified Emotion analysis
 TEMPORAL_DIR = DERIVATIVES_DIR / 'temporal' / BATCH_NAME / FAA_METHOD
 TEMPORAL_DIR.mkdir(parents=True, exist_ok=True)
 

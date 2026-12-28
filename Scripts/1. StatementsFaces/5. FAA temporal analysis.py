@@ -1,6 +1,5 @@
 # %% #######################################################################################################################
 # The goal of this script is to run temporal bin analysis, where we test whether FAA has changed from beginning to end of tasks
-# Gustavo Couto de Jesus | @gustavocjesus.bsky.social | www.linkedin.com/in/gustavocj | https://github.com/GustavoCoutoJesus
 ############################################################################################################################
 
 # %% Cell 1: Setup, Single-Trial Extraction & Temporal Binning

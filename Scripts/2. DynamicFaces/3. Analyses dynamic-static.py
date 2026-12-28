@@ -1,6 +1,5 @@
 # %% #######################################################################################################################
 # The goal of this script is to run core FAA regressions: Dynamic-Static
-# Gustavo Couto de Jesus | @gustavocjesus.bsky.social | www.linkedin.com/in/gustavocj | https://github.com/GustavoCoutoJesus
 ############################################################################################################################
 
 # %% Cell 1: Single-Trial Data Extraction & Trial-Level Baselining

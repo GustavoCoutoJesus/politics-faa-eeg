@@ -1,7 +1,6 @@
 # %% #######################################################################################################################
 # The goal of this script is to provide a quality check to the preprocessed data and build a report
 # The first run corresponds to the first batch, before we relaxed the preprocessing procedure.
-# Gustavo Couto de Jesus | @gustavocjesus.bsky.social | www.linkedin.com/in/gustavocj | https://github.com/GustavoCoutoJesus
 ############################################################################################################################
 
 # %% Advanced Quality Control (Grouped SNR, Periodograms, Condition Overviews) & Flagging
@@ -558,7 +557,7 @@ ALPHA_BAND = (8.0, 12.0)
 EXCLUDE_SUBJECTS = []
 
 # Directories
-PROJECT_FOLDER = Path("C:/Users/gcoutod/OneDrive - UvA/Amsterdam Team/Research/Projects - Gustavo/Politics_EEG/TYP/analysis")
+PROJECT_FOLDER = Path("DEFINE YOUR FOLDER NAME HERE")
 DERIVATIVES_DIR = PROJECT_FOLDER / 'bids_emotion' / 'derivatives' / 'processed' / BATCH_NAME
 QC_DIR = PROJECT_FOLDER / 'bids_emotion' / 'derivatives' / 'quality_check' / BATCH_NAME
 CSV_PATH = DERIVATIVES_DIR / f"Data_Quality_Report_{BATCH_NAME}.csv"
